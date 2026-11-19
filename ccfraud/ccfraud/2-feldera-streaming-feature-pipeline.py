@@ -98,9 +98,11 @@ container_id = subprocess.check_output(
 ).strip()
 
 print(f"container_id is {container_id}")
-# Remove any existing file/symlink at /tmp/<hostname> in the container, then copy certs in
+# Remove any existing file/symlink at /tmp/<hostname> in the container, then copy certs in.
+# Run as root: the host dir is chmod 555 (see scripts/1a-run-feldera.sh), and docker cp
+# preserves that mode, so a non-root user cannot delete a previously copied cert dir.
 subprocess.run([
-    "docker", "exec", container_id,
+    "docker", "exec", "-u", "root", container_id,
     "bash", "-c", f"rm -rf /tmp/{hostname}"
 ], check=True)
 subprocess.run([
@@ -149,7 +151,8 @@ def build_sql(
         SUM(COALESCE(amount, 0)) OVER window_7_day AS sum_trans_last_week,
         COUNT(amount) OVER window_7_day AS num_trans_last_week
     FROM
-         credit_card_transactions AS t
+         -- Feldera requires a non-nullable ORDER BY column for RANGE windows with offsets
+         (SELECT * FROM credit_card_transactions WHERE ts IS NOT NULL) AS t
     WINDOW
         window_10_minute AS (
             PARTITION BY cc_num
@@ -205,9 +208,9 @@ def build_sql(
         LAG(event_time) OVER
           (PARTITION BY cc_num ORDER BY event_time ASC) AS prev_ts,
         LAG(ip_address) OVER
-          (PARTITION BY cc_num ORDER BY ip_address ASC) AS prev_ip_address,
+          (PARTITION BY cc_num ORDER BY event_time ASC) AS prev_ip_address,
         LAG(card_present) OVER
-          (PARTITION BY cc_num ORDER BY card_present ASC) AS prev_card_present
+          (PARTITION BY cc_num ORDER BY event_time ASC) AS prev_card_present
     FROM cc_trans_card AS ctc;
 
     CREATE VIEW cc_trans_aggs_fg
@@ -275,6 +278,7 @@ kafka_config = kafka_api.get_default_config()
 
 fs_sink_config = json.dumps(
     {
+        "name": "cc_trans_aggs_fg_sink",
         "transport": {
             "name": "kafka_output",
             "config": create_producer_kafka_config(kafka_config, windowed_fg, project),
@@ -288,6 +292,7 @@ fs_sink_config = json.dumps(
 
 transaction_source_config = json.dumps(
     {
+        "name": "credit_card_transactions_source",
         "transport": {
             "name": "kafka_input",
             "config": create_consumer_kafka_config(kafka_config, cc_trans_fg),
@@ -301,6 +306,7 @@ transaction_source_config = json.dumps(
 
 card_details_source_config = json.dumps(
     {
+        "name": "card_details_source",
         "transport": {
             "name": "kafka_input",
             "config": create_consumer_kafka_config(kafka_config, card_details_fg),
